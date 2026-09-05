@@ -1,0 +1,48 @@
+# ─── Core UI ──────────────────────────────────────────────────────────────────
+PySide6>=6.6.0
+
+# ─── Logging ──────────────────────────────────────────────────────────────────
+loguru>=0.7.0
+
+# ─── Configuration ────────────────────────────────────────────────────────────
+pydantic>=2.0.0
+pydantic-settings>=2.0.0
+python-dotenv>=1.0.0
+
+# ─── Audio I/O ────────────────────────────────────────────────────────────────
+sounddevice>=0.4.6
+numpy>=1.24.0
+
+# ─── Wake Word Detection ──────────────────────────────────────────────────────
+# OpenWakeWord — downloads ONNX model weights on first run (~15 MB)
+openwakeword>=0.6.0
+
+# ─── Voice Activity Detection (VAD) ──────────────────────────────────────────
+# Silero VAD requires PyTorch.
+# Use the CPU-only build to avoid the Windows 260-char path-length error
+# that the full torch package triggers (WinError 206).
+# Install with: pip install torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+# OR enable Windows long paths: HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\LongPathsEnabled=1
+# If neither is available, SileroVAD degrades gracefully (all frames pass through).
+torch>=2.1.0
+torchaudio>=2.1.0
+
+# ─── Speech-to-Text ───────────────────────────────────────────────────────────
+faster-whisper>=1.0.0
+
+# ─── Text-to-Speech ───────────────────────────────────────────────────────────
+edge-tts>=6.1.0
+pyttsx3>=2.90          # offline TTS fallback
+pygame>=2.5.0          # audio playback
+
+# ─── LLM Backends ─────────────────────────────────────────────────────────────
+ollama>=0.2.0          # local Ollama client
+google-generativeai>=0.5.0  # Gemini API
+
+# ─── Database ─────────────────────────────────────────────────────────────────
+sqlalchemy>=2.0.0
+aiosqlite>=0.20.0
+
+# ─── Vector Store / Memory ────────────────────────────────────────────────────
+chromadb>=0.5.0
+sentence-transformers>=3.0.0
