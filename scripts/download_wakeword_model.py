@@ -116,7 +116,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--force",
-        action="store_false",
+        action="store_true",
         help="Re-download even if model is already cached",
     )
 

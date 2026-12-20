@@ -1,0 +1,22 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+# JARVIS — Optional Dependencies (Install only if you need these features)
+# Install with: pip install -r requirements-optional.txt
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# ── Optional Fallback PDF / OCR Engines ───────────────────────────────────────
+pdfplumber>=0.10.0
+pytesseract>=0.3.10
+# paddlepaddle>=2.6.0
+# paddleocr>=2.7.0
+
+# ── Browser Automation (WhatsApp Web / Form Filling) ──────────────────────────
+playwright>=1.42.0
+
+# ── Optional Official Free Google APIs (Gmail & Google Calendar OAuth) ────────
+google-api-python-client>=2.130.0
+google-auth-oauthlib>=1.2.0
+google-auth-httplib2>=0.2.0
+
+# ── Optional Cloud TTS (free, unofficial Edge TTS — disabled by default) ──────
+# edge-tts>=6.1.9
+# pygame>=2.5.0

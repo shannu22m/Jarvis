@@ -77,6 +77,8 @@ class SystemTray(QSystemTrayIcon):
 
         # Actions
         menu.addAction("🖥  Open Dashboard", self._on_dashboard)
+        self._mute_action = menu.addAction("🎤  Mute Microphone", self._on_toggle_mic)
+        menu.addAction("⏹  Stop Speaking", self._on_interrupt)
         menu.addAction("⚙️  Settings", self._on_settings)
         menu.addSeparator()
         menu.addAction("✕  Quit JARVIS", self._app.quit_jarvis)
@@ -109,7 +111,26 @@ class SystemTray(QSystemTrayIcon):
             self._on_dashboard()
 
     def _on_dashboard(self) -> None:
-        log.info("Dashboard requested (not yet implemented)")
+        try:
+            self._app.open_dashboard()
+        except Exception as exc:
+            log.info(f"Dashboard open: {exc}")
+
+    def _on_toggle_mic(self) -> None:
+        try:
+            muted = self._app.toggle_microphone()
+            self._mute_action.setText("🔇  Unmute Microphone" if muted else "🎤  Mute Microphone")
+        except Exception as exc:
+            log.warning(f"Toggle mic error: {exc}")
+
+    def _on_interrupt(self) -> None:
+        try:
+            self._app.interrupt_speech()
+        except Exception as exc:
+            log.warning(f"Interrupt speech error: {exc}")
 
     def _on_settings(self) -> None:
-        log.info("Settings requested (not yet implemented)")
+        try:
+            self._app.open_dashboard(section="settings")
+        except Exception as exc:
+            log.info(f"Settings open: {exc}")

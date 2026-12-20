@@ -1,42 +1,33 @@
 """
 JARVIS — Main Application (QApplication subclass)
 
-Orchestrates all Phase 1 components:
-  ┌──────────────────────────────────────────┐
-  │  Qt Main Thread                          │
-  │   JarvisApp                             │
-  │     ├── SystemTray                      │
-  │     └── JarvisPopup                     │
-  └──────────────────────────────────────────┘
-        ↑  Qt Signals (thread-safe bridge)
-  ┌──────────────────────────────────────────┐
-  │  Daemon Thread: WakeWordDetector         │
-  │     MicrophoneStream → OpenWakeWord      │
-  │     → event_bus.emit(wake_word.detected) │
-  └──────────────────────────────────────────┘
-        ↓  daemon thread
-  ┌──────────────────────────────────────────┐
-  │  Daemon Thread: TTS                      │
-  │     EdgeTTSSynthesizer → pygame          │
-  └──────────────────────────────────────────┘
+Orchestrates all desktop components cleanly across threads:
+  - Qt Main Thread: SystemTray, JarvisPopup, DashboardWindow, Reminder timer
+  - Daemon Thread: WakeWordDetector (Mic → Silero VAD → OpenWakeWord)
+  - Daemon Thread: ConversationEngine (STT → MasterAgent → TTS)
 
 Key design rule: NEVER touch Qt widgets from a non-main thread.
-The _JarvisSignals bridge converts event-bus callbacks (which may
-arrive on any thread) into Qt signal emissions, which Qt
-automatically delivers on the main thread.
 """
+
+from __future__ import annotations
 
 import sys
 import threading
+from datetime import datetime, timezone
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtWidgets import QApplication
 
 from config.constants import (
+    APP_NAME,
+    APP_VERSION,
+    EVT_CONFIRMATION_REQUIRED,
+    EVT_CONVERSATION_RESPONSE,
     EVT_STATE_CHANGED,
     EVT_WAKE_WORD_DETECTED,
     GREETING_MESSAGE,
 )
+from config.settings import settings
 from core.event_bus import event_bus
 from core.logger import get_logger
 from core.state_manager import JarvisState, state_manager
@@ -47,38 +38,40 @@ log = get_logger(__name__)
 # ─── Thread-Safe Qt Signal Bridge ─────────────────────────────────────────────
 
 class _Signals(QObject):
-    """
-    Qt signals are automatically marshalled to the receiver's thread.
-    Using this QObject as the bridge makes cross-thread UI updates safe.
-    """
-    wake_word = Signal(dict)   # payload: {"score": float, "model": str}
-    state_changed = Signal(str)  # payload: label string
+    """Marshals event-bus payloads from worker threads onto the Qt main thread."""
+
+    wake_word = Signal(dict)              # {"score": float, "model": str}
+    state_changed = Signal(str)           # human-readable label
+    conversation_response = Signal(str)   # response text
+    confirmation_required = Signal(dict)  # {"id": str, "action": str, "description": str}
+    reminder_due = Signal(str, str)       # (title, message)
 
 
 # ─── Main Application ─────────────────────────────────────────────────────────
 
 class JarvisApp(QApplication):
-    """
-    The single QApplication instance for JARVIS.
-
-    Lifecycle:
-        app = JarvisApp()
-        app.start()           # kicks off background services
-        sys.exit(app.exec())  # enters Qt event loop
-    """
+    """The single QApplication instance for JARVIS."""
 
     def __init__(self) -> None:
         super().__init__(sys.argv)
         self.setQuitOnLastWindowClosed(False)
-        self.setApplicationName("JARVIS")
-        self.setApplicationVersion("0.1.0")
+        self.setApplicationName(APP_NAME)
+        self.setApplicationVersion(APP_VERSION)
+
+        self._shutting_down = False
+        self._dashboard = None
+        self._mic_muted = False
 
         # ── Signal bridge ──────────────────────────────────────────────────────
         self._sig = _Signals()
         self._sig.wake_word.connect(self._on_wake_word_main)
         self._sig.state_changed.connect(self._on_state_main)
+        self._sig.conversation_response.connect(self._on_response_main)
+        self._sig.confirmation_required.connect(self._on_confirmation_main)
+        self._sig.reminder_due.connect(self._on_reminder_main)
 
         # ── Lazy-import heavy modules to keep startup fast ──────────────────
+        from ai.conversation import conversation_engine
         from modules.desktop_core.popup import JarvisPopup
         from modules.desktop_core.tray import SystemTray
         from voice.tts.synthesizer import tts
@@ -89,15 +82,27 @@ class JarvisApp(QApplication):
 
         self._popup = JarvisPopup()
         self._tts = tts
-        self._detector = WakeWordDetector()
+        self._detector = WakeWordDetector(
+            model_name=settings.wake_word_model,
+            threshold=settings.wake_word_threshold,
+        )
+        self._conv_engine = conversation_engine
 
         # ── Wire event bus → Qt signals ────────────────────────────────────
         event_bus.subscribe(EVT_WAKE_WORD_DETECTED, self._bridge_wake_word)
         event_bus.subscribe(EVT_STATE_CHANGED, self._bridge_state)
+        event_bus.subscribe(EVT_CONVERSATION_RESPONSE, self._bridge_response)
+        event_bus.subscribe(EVT_CONFIRMATION_REQUIRED, self._bridge_confirmation)
 
-        log.success("JarvisApp ready")
+        # ── APScheduler / fallback reminder polling ─────────────────────────
+        self._scheduler = None
+        self._reminder_timer = QTimer(self)
+        self._reminder_timer.timeout.connect(self._check_reminders)
+        self._reminder_timer.setInterval(30_000)
 
-    # ── Public ────────────────────────────────────────────────────────────────
+        log.success("JarvisApp ready — full pipeline active")
+
+    # ── Public Lifecycle API ──────────────────────────────────────────────────
 
     def start(self) -> None:
         """Transition to IDLE and start background services."""
@@ -109,23 +114,90 @@ class JarvisApp(QApplication):
             name="DetectorInit",
         ).start()
 
+        self._start_scheduler()
+        if self._scheduler is None:
+            self._reminder_timer.start()
+
         self._tray.showMessage(
-            "JARVIS",
-            "Running in the background.\nSay  'Hey Jarvis'  to activate.",
+            APP_NAME,
+            f"Running in the background.\nSay 'Hey Jarvis' to activate, {settings.user_name}.",
             msecs=3500,
         )
         log.info("JARVIS is running. Say 'Hey Jarvis' to activate.")
 
+    def toggle_microphone(self) -> bool:
+        """Mute/unmute background wake-word listening. Returns new muted state."""
+        self._mic_muted = not self._mic_muted
+        if self._mic_muted:
+            self._detector.pause()
+            state_manager.set_state(JarvisState.SLEEPING)
+            log.info("Microphone muted (wake-word detection paused)")
+        else:
+            self._detector.resume()
+            state_manager.set_state(JarvisState.IDLE)
+            log.info("Microphone unmuted (wake-word detection resumed)")
+        return self._mic_muted
+
+    def interrupt_speech(self) -> None:
+        """Stop ongoing TTS playback immediately."""
+        try:
+            self._tts.stop()
+            log.info("Speech interrupted by user")
+        except Exception as exc:
+            log.debug(f"Interrupt speech error: {exc}")
+
     def quit_jarvis(self) -> None:
-        """Graceful shutdown."""
+        """Idempotent graceful shutdown."""
+        if self._shutting_down:
+            return
+        self._shutting_down = True
         log.info("Shutting down JARVIS…")
+
+        try:
+            self._reminder_timer.stop()
+        except Exception:
+            pass
+
+        if self._scheduler is not None:
+            try:
+                self._scheduler.shutdown(wait=False)
+            except Exception:
+                pass
+
+        try:
+            self._tts.stop()
+        except Exception:
+            pass
+
         try:
             self._detector.stop()
         except Exception:
             pass
+
+        # Detach event bus handlers
+        event_bus.unsubscribe(EVT_WAKE_WORD_DETECTED, self._bridge_wake_word)
+        event_bus.unsubscribe(EVT_STATE_CHANGED, self._bridge_state)
+        event_bus.unsubscribe(EVT_CONVERSATION_RESPONSE, self._bridge_response)
+        event_bus.unsubscribe(EVT_CONFIRMATION_REQUIRED, self._bridge_confirmation)
+
         self.quit()
 
-    # ── Bridge callbacks (called from detector / event-bus thread) ────────────
+    def open_dashboard(self, section: str | None = None) -> None:
+        """Open the JARVIS dashboard window, optionally jumping to a section."""
+        try:
+            from modules.dashboard.window import DashboardWindow
+
+            if self._dashboard is None:
+                self._dashboard = DashboardWindow()
+            if section and hasattr(self._dashboard, "navigate_to"):
+                self._dashboard.navigate_to(section)
+            self._dashboard.show()
+            self._dashboard.raise_()
+            self._dashboard.activateWindow()
+        except Exception as exc:
+            log.error(f"Dashboard open failed: {exc}")
+
+    # ── Event-bus Bridges (background thread safe) ────────────────────────────
 
     def _bridge_wake_word(self, data: dict) -> None:
         self._sig.wake_word.emit(data or {})
@@ -134,39 +206,153 @@ class JarvisApp(QApplication):
         label = (data or {}).get("label", "Idle")
         self._sig.state_changed.emit(label)
 
-    # ── Qt slot handlers (always on Qt main thread — safe to touch UI) ────────
+    def _bridge_response(self, data: dict) -> None:
+        text = (data or {}).get("text", "")
+        if text:
+            self._sig.conversation_response.emit(text)
+
+    def _bridge_confirmation(self, data: dict) -> None:
+        self._sig.confirmation_required.emit(data or {})
+
+    # ── Qt Slot Handlers (always on Qt main thread) ───────────────────────────
 
     def _on_wake_word_main(self, data: dict) -> None:
-        """Show popup and speak greeting."""
-        if not state_manager.is_available():
-            log.debug("Wake word received but system is busy — ignoring")
+        """Wake word detected → pause detector → greet → full voice turn → resume."""
+        if self._mic_muted or not state_manager.is_available():
+            log.debug("Wake word received while muted or busy — ignoring")
             return
 
-        state_manager.set_state(JarvisState.SPEAKING)
-        self._popup.show_greeting(GREETING_MESSAGE)
+        score = float(data.get("score", 0.0))
+        greeting = settings.greeting_message or GREETING_MESSAGE
+        log.info(f"Wake word detected (score={score:.3f})")
 
-        # Pause detection while we're speaking to prevent the TTS audio
-        # from triggering another wake-word event.
+        self._popup.show_greeting(greeting)
         self._detector.pause()
 
-        def _speak_then_idle() -> None:
+        def _run_pipeline() -> None:
             try:
-                self._tts.speak(GREETING_MESSAGE)
-            finally:
+                # 1. Speak greeting synchronously so mic doesn't capture our own voice
+                self._tts.speak(greeting)
+                # 2. Run the full STT → MasterAgent → TTS turn synchronously in this worker thread
+                self._conv_engine.run_conversation_turn()
+            except Exception as exc:
+                log.error(f"Wake word pipeline error: {exc}")
                 state_manager.set_state(JarvisState.IDLE)
-                self._detector.resume()
+            finally:
+                # Only resume AFTER the entire conversation turn completes (and if not muted)
+                if not self._mic_muted and not self._shutting_down:
+                    self._detector.resume()
 
-        threading.Thread(target=_speak_then_idle, daemon=True, name="TTS").start()
+        threading.Thread(
+            target=_run_pipeline,
+            daemon=True,
+            name="WakeWordPipeline",
+        ).start()
+
+    def _on_response_main(self, text: str) -> None:
+        """Update popup with the agent response text."""
+        if self._popup.isVisible():
+            self._popup.show_response(text)
 
     def _on_state_main(self, label: str) -> None:
         self._tray.update_status(label)
 
-    # ── Internal ──────────────────────────────────────────────────────────────
+    def _on_confirmation_main(self, data: dict) -> None:
+        """Prompt the user before any sensitive/destructive action."""
+        from PySide6.QtWidgets import QMessageBox
+        from security.permissions import permission_manager
+
+        req_id = data.get("id", "")
+        action = data.get("action", "Sensitive Action")
+        description = data.get("description", "Do you want to allow this action?")
+
+        reply = QMessageBox.question(
+            self._dashboard,
+            f"JARVIS Permission Required — {action}",
+            f"{description}\n\nAllow JARVIS to proceed?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        permission_manager.resolve_request(
+            req_id,
+            approved=(reply == QMessageBox.StandardButton.Yes),
+        )
+
+    def _on_reminder_main(self, title: str, message: str) -> None:
+        self._tray.showMessage(f"Reminder: {title}", message, msecs=8000)
+        if state_manager.is_available() and not self._mic_muted:
+            threading.Thread(
+                target=self._tts.speak,
+                args=(f"Reminder: {title}",),
+                daemon=True,
+                name="ReminderTTS",
+            ).start()
+
+    # ── Internal Helpers ──────────────────────────────────────────────────────
 
     def _run_detector(self) -> None:
-        """Start the wake word detector (runs in a separate thread)."""
+        """Start the wake word detector in a separate thread."""
         try:
             self._detector.start()
         except Exception as exc:
             log.error(f"Wake word detector failed to start: {exc}")
             state_manager.set_state(JarvisState.ERROR)
+
+    def _start_scheduler(self) -> None:
+        """Start APScheduler if installed for recurring reminders/tasks."""
+        try:
+            from apscheduler.schedulers.background import BackgroundScheduler
+
+            scheduler = BackgroundScheduler(timezone="UTC")
+            scheduler.add_job(
+                self._check_reminders,
+                "interval",
+                seconds=30,
+                id="jarvis_reminder_check",
+                replace_existing=True,
+            )
+            scheduler.start()
+            self._scheduler = scheduler
+            log.info("APScheduler started for background reminder monitoring")
+        except ImportError:
+            log.debug("APScheduler not installed — using QTimer fallback for reminders")
+        except Exception as exc:
+            log.warning(f"APScheduler failed to start ({exc}) — using QTimer fallback")
+
+    def _check_reminders(self) -> None:
+        """Poll SQLite for due reminders and emit notifications safely."""
+        try:
+            from database.models import Reminder
+            from database.session import get_db_session
+
+            now_utc = datetime.now(timezone.utc)
+            now_naive = now_utc.replace(tzinfo=None)
+
+            with get_db_session() as session:
+                due = (
+                    session.query(Reminder)
+                    .filter(
+                        Reminder.is_triggered == False,  # noqa: E712
+                        Reminder.is_dismissed == False,  # noqa: E712
+                    )
+                    .all()
+                )
+                for reminder in due:
+                    remind_at = reminder.remind_at
+                    if remind_at is None:
+                        continue
+                    # Normalize naive vs aware datetimes from SQLite
+                    if remind_at.tzinfo is None:
+                        is_due = remind_at <= now_naive
+                    else:
+                        is_due = remind_at <= now_utc
+
+                    if is_due:
+                        reminder.is_triggered = True
+                        log.info(f"Reminder triggered: '{reminder.title}'")
+                        self._sig.reminder_due.emit(
+                            reminder.title,
+                            reminder.message or reminder.title,
+                        )
+        except Exception as exc:
+            log.debug(f"Reminder check error: {exc}")

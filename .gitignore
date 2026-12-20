@@ -1,0 +1,73 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# Environment variables & secrets (NEVER commit)
+.env
+config/google_credentials.json
+config/token.json
+config/gmail_credentials.json
+config/gmail_token.json
+*.key
+*.pem
+data/.jwt_secret
+
+# Testing & tooling caches
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Build & packaging
+build/
+dist/
+*.egg-info/
+*.spec
+
+# Runtime data (preserve directory placeholders)
+data/logs/*
+!data/logs/.gitkeep
+data/database/*.db
+data/database/*.db-wal
+data/database/*.db-shm
+data/database/*.sqlite*
+!data/database/.gitkeep
+data/memory/*
+!data/memory/.gitkeep
+data/cache/*
+!data/cache/.gitkeep
+data/temp/*
+!data/temp/.gitkeep
+data/uploads/*
+!data/uploads/.gitkeep
+data/conversations/*
+!data/conversations/.gitkeep
+
+# Local AI model weights (downloaded by setup scripts)
+models/whisper/*
+!models/whisper/.gitkeep
+models/embeddings/*
+!models/embeddings/.gitkeep
+models/wakeword/*
+!models/wakeword/.gitkeep
+models/ollama/*
+!models/ollama/.gitkeep
+models/piper/*
+!models/piper/.gitkeep
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.log

@@ -1,48 +1,62 @@
-# ─── Core UI ──────────────────────────────────────────────────────────────────
+# ═══════════════════════════════════════════════════════════════════════════════
+# JARVIS — Core Python Dependencies (100% Free & Open-Source)
+# Install with: pip install -r requirements.txt
+# Heavy optional extras (OCR, browser automation, Google OAuth):
+#   pip install -r requirements-optional.txt
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# ── Core Framework & Desktop UI ───────────────────────────────────────────────
 PySide6>=6.6.0
 
-# ─── Logging ──────────────────────────────────────────────────────────────────
-loguru>=0.7.0
-
-# ─── Configuration ────────────────────────────────────────────────────────────
+# ── Configuration & Logging ───────────────────────────────────────────────────
 pydantic>=2.0.0
 pydantic-settings>=2.0.0
 python-dotenv>=1.0.0
+loguru>=0.7.0
 
-# ─── Audio I/O ────────────────────────────────────────────────────────────────
-sounddevice>=0.4.6
-numpy>=1.24.0
-
-# ─── Wake Word Detection ──────────────────────────────────────────────────────
-# OpenWakeWord — downloads ONNX model weights on first run (~15 MB)
-openwakeword>=0.6.0
-
-# ─── Voice Activity Detection (VAD) ──────────────────────────────────────────
-# Silero VAD requires PyTorch.
-# Use the CPU-only build to avoid the Windows 260-char path-length error
-# that the full torch package triggers (WinError 206).
-# Install with: pip install torch torchaudio --index-url https://download.pytorch.org/whl/cpu
-# OR enable Windows long paths: HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\LongPathsEnabled=1
-# If neither is available, SileroVAD degrades gracefully (all frames pass through).
-torch>=2.1.0
-torchaudio>=2.1.0
-
-# ─── Speech-to-Text ───────────────────────────────────────────────────────────
-faster-whisper>=1.0.0
-
-# ─── Text-to-Speech ───────────────────────────────────────────────────────────
-edge-tts>=6.1.0
-pyttsx3>=2.90          # offline TTS fallback
-pygame>=2.5.0          # audio playback
-
-# ─── LLM Backends ─────────────────────────────────────────────────────────────
-ollama>=0.2.0          # local Ollama client
-google-generativeai>=0.5.0  # Gemini API
-
-# ─── Database ─────────────────────────────────────────────────────────────────
+# ── Database & Scheduling ─────────────────────────────────────────────────────
 sqlalchemy>=2.0.0
-aiosqlite>=0.20.0
+apscheduler>=3.10.4
 
-# ─── Vector Store / Memory ────────────────────────────────────────────────────
+# ── Local AI / LLM & Multi-Agent Orchestration ────────────────────────────────
+ollama>=0.3.0
+langgraph>=0.2.0
+langchain-core>=0.3.0
+
+# ── Speech Recognition & Audio (Offline) ──────────────────────────────────────
+faster-whisper>=1.0.0
+sounddevice>=0.4.6
+numpy>=1.24.0,<2.0.0
+openwakeword>=0.6.0
+onnxruntime>=1.16.0
+
+# ── Text-to-Speech (Offline-first: Piper primary + pyttsx3 fallback) ──────────
+pyttsx3>=2.90
+piper-tts>=1.2.0 ; sys_platform == "win32" or sys_platform == "linux"
+
+# ── Long-Term Vector Memory (Offline) ─────────────────────────────────────────
 chromadb>=0.5.0
-sentence-transformers>=3.0.0
+sentence-transformers>=2.7.0
+
+# ── Document Processing (Local) ───────────────────────────────────────────────
+PyMuPDF>=1.24.0
+python-docx>=1.1.0
+Pillow>=10.0.0
+
+# ── Desktop Automation ────────────────────────────────────────────────────────
+pyautogui>=0.9.54
+
+# ── FastAPI Local Backend ─────────────────────────────────────────────────────
+fastapi>=0.111.0
+uvicorn[standard]>=0.30.0
+
+# ── System Monitoring & Security ──────────────────────────────────────────────
+psutil>=5.9.0
+cryptography>=42.0.0
+requests>=2.31.0
+httpx>=0.27.0
+
+# ── Testing ───────────────────────────────────────────────────────────────────
+pytest>=8.0.0
+pytest-asyncio>=0.23.0
+pytest-mock>=3.12.0

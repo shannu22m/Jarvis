@@ -189,7 +189,7 @@ class JarvisPopup(QWidget):
         divider.setStyleSheet("background: rgba(0, 255, 140, 25);")
 
         # ── Message ───────────────────────────────────────────────────────────
-        self._msg = QLabel("Yes, Iron Man")
+        self._msg = QLabel("Hey Shanmukha.")
         self._msg.setFont(QFont("Segoe UI", 10))
         self._msg.setStyleSheet("color: rgba(210, 225, 255, 0.92); background: transparent;")
         self._msg.setWordWrap(True)
@@ -289,6 +289,22 @@ class JarvisPopup(QWidget):
 
         # Auto-dismiss
         self._dismiss_timer.start(self._AUTO_HIDE_MS)
+
+    def show_response(self, response_text: str) -> None:
+        """
+        Update the popup message with the agent's response.
+        Called from the Qt main thread when a conversation reply is ready.
+        """
+        if not self.isVisible():
+            return
+        # Truncate long responses for the popup
+        display = response_text[:200]
+        if len(response_text) > 200:
+            display += "…"
+        self._msg.setText(display)
+        # Extend auto-dismiss to give user time to read
+        self._dismiss_timer.stop()
+        self._dismiss_timer.start(self._AUTO_HIDE_MS + 3000)
 
     def hide_popup(self) -> None:
         """Fade the popup out gracefully."""

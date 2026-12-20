@@ -1,16 +1,15 @@
 """
 JARVIS — Central Pydantic Settings
 
-Loaded once at import time from the .env file (falls back to defaults
-if .env is missing so the app works out-of-the-box in development).
+Loaded once at import time from the .env file (falls back to safe local
+defaults if .env is missing so the app runs out-of-the-box).
 
-Usage::
-
-    from config.settings import settings
-    print(settings.llm_backend)
-    print(settings.wake_word_threshold)
+Hardware profile detected for this workstation:
+  Intel Core i7-1360P (16 threads), 15.7 GB RAM, Intel Iris Xe (CPU inference)
+  Recommended local models: llama3.2:3b (fast) or qwen3:4b (balanced)
 """
 
+from pathlib import Path
 from typing import Literal
 
 from pydantic import Field, field_validator
@@ -28,21 +27,34 @@ class JarvisSettings(BaseSettings):
     # ── Application ───────────────────────────────────────────────────────────
     jarvis_env: Literal["development", "production", "testing"] = "development"
     jarvis_debug: bool = True
+    user_name: str = "Shanmukha"
+    greeting_message: str = "Hey Shanmukha."
 
-    # ── LLM Backend ───────────────────────────────────────────────────────────
-    llm_backend: Literal["ollama", "gemini"] = "ollama"
+    # ── Local LLM Backend (Ollama — 100% Free & Offline) ──────────────────────
+    llm_backend: Literal["ollama"] = "ollama"
     ollama_base_url: str = "http://localhost:11434"
-    ollama_model: str = "qwen2.5:7b"
-    gemini_api_key: str = ""
-    gemini_model: str = "gemini-1.5-flash"
+    ollama_model: str = "llama3.2:3b"
+    ollama_fast_model: str = "llama3.2:3b"
+    ollama_reasoning_model: str = "qwen3:4b"
+    ollama_timeout: int = 120
 
-    # ── Speech Recognition ────────────────────────────────────────────────────
+    # ── Speech Recognition (Faster-Whisper — Offline) ─────────────────────────
     whisper_model: Literal["tiny", "base", "small", "medium", "large"] = "base"
     whisper_device: Literal["cpu", "cuda"] = "cpu"
+    whisper_compute_type: Literal["int8", "float16", "float32"] = "int8"
+    stt_silence_threshold: float = Field(default=0.015, ge=0.001, le=0.5)
+    stt_silence_timeout: float = Field(default=1.8, ge=0.3, le=10.0)
+    stt_max_record_seconds: float = Field(default=30.0, ge=3.0, le=120.0)
+    conversation_mode: bool = True
+    conversation_followup_timeout: float = Field(default=6.0, ge=1.0, le=30.0)
 
-    # ── Text-to-Speech ────────────────────────────────────────────────────────
-    tts_engine: Literal["edge-tts", "piper"] = "edge-tts"
-    tts_voice: str = "en-US-JennyNeural"
+    # ── Text-to-Speech (Piper local primary, pyttsx3 offline fallback) ────────
+    tts_engine: Literal["piper", "pyttsx3", "edge-tts"] = "piper"
+    tts_voice: str = "en_US-lessac-medium"
+    edge_tts_voice: str = "en-US-JennyNeural"
+    piper_model_path: str = "models/piper/en_US-lessac-medium.onnx"
+    piper_executable: str = ""  # Empty = auto-detect on PATH / .venv
+    tts_rate: int = Field(default=175, ge=80, le=320)
 
     # ── Wake Word ─────────────────────────────────────────────────────────────
     wake_word_model: str = "hey_jarvis"
@@ -50,28 +62,31 @@ class JarvisSettings(BaseSettings):
     mic_sample_rate: int = 16000
     mic_chunk_size: int = 1280
 
-    # ── Database ──────────────────────────────────────────────────────────────
-    db_type: Literal["sqlite", "postgresql"] = "sqlite"
+    # ── Database (SQLite local) ───────────────────────────────────────────────
+    db_type: Literal["sqlite"] = "sqlite"
     sqlite_path: str = "data/database/jarvis.db"
-    postgres_url: str = ""
 
-    # ── Vector DB ─────────────────────────────────────────────────────────────
+    # ── Vector DB (ChromaDB local) ────────────────────────────────────────────
     chroma_persist_dir: str = "data/memory"
     embedding_model: str = "all-MiniLM-L6-v2"
 
-    # ── External APIs ─────────────────────────────────────────────────────────
+    # ── Optional Free Official Integrations (OAuth / Personal Tokens via .env)
     github_token: str = ""
     openweather_api_key: str = ""
     google_calendar_credentials_path: str = "config/google_credentials.json"
+    gmail_credentials_path: str = "config/gmail_credentials.json"
+    default_city: str = "Hyderabad"
 
-    # ── FastAPI Backend ───────────────────────────────────────────────────────
+    # ── FastAPI Backend (localhost only) ──────────────────────────────────────
     backend_host: str = "127.0.0.1"
     backend_port: int = 8000
 
-    # ── Security ──────────────────────────────────────────────────────────────
-    secret_key: str = "change_this_to_a_random_secret_in_production_xxxxx"
+    # ── Security & Permissions ────────────────────────────────────────────────
+    # Set a strong random key in .env; a per-machine key file is preferred in production
+    secret_key: str = ""
     jwt_algorithm: str = "HS256"
     jwt_expire_minutes: int = 1440
+    require_action_confirmation: bool = True
 
     # ── Derived properties ────────────────────────────────────────────────────
     @property
@@ -83,10 +98,14 @@ class JarvisSettings(BaseSettings):
         return self.jarvis_env == "production"
 
     @property
+    def resolved_sqlite_path(self) -> Path:
+        from config.constants import BASE_DIR
+        p = Path(self.sqlite_path)
+        return p if p.is_absolute() else (BASE_DIR / p)
+
+    @property
     def database_url(self) -> str:
-        if self.db_type == "sqlite":
-            return f"sqlite+aiosqlite:///{self.sqlite_path}"
-        return self.postgres_url
+        return f"sqlite:///{self.resolved_sqlite_path.as_posix()}"
 
     @field_validator("wake_word_threshold")
     @classmethod
