@@ -218,6 +218,44 @@ class MicrophoneStream:
                 devices.append({"index": i, "name": dev["name"]})
         return devices
 
+    @staticmethod
+    def list_output_devices() -> list[dict]:
+        """Return a list of available audio output devices."""
+        import sounddevice as sd
+
+        devices = []
+        for i, dev in enumerate(sd.query_devices()):
+            if dev["max_output_channels"] > 0:
+                devices.append({"index": i, "name": dev["name"]})
+        return devices
+
+    @staticmethod
+    def calibrate_ambient_noise(
+        duration_seconds: float = 2.0,
+        device_index: int | None = None,
+    ) -> float:
+        """
+        Explicit user-initiated ambient noise calibration.
+        Samples local audio in memory only (never saved or uploaded) and
+        returns a recommended normalized RMS silence threshold.
+        """
+        import sounddevice as sd
+        from voice.stt.transcriber import compute_normalized_rms
+
+        frames = int(AUDIO_SAMPLE_RATE * max(0.5, min(duration_seconds, 10.0)))
+        recording = sd.rec(
+            frames,
+            samplerate=AUDIO_SAMPLE_RATE,
+            channels=AUDIO_CHANNELS,
+            dtype="int16",
+            device=device_index,
+        )
+        sd.wait()
+        rms = compute_normalized_rms(np.squeeze(recording))
+        recommended = min(max(rms * 2.5, 0.01), 0.15)
+        log.info(f"Ambient noise calibrated: floor_rms={rms:.4f}, recommended_threshold={recommended:.4f}")
+        return round(recommended, 4)
+
     def __repr__(self) -> str:
         return (
             f"<MicrophoneStream rate={self.sample_rate} "

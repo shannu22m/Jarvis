@@ -74,7 +74,7 @@ def main() -> None:
     logger.info("=" * 60)
 
     # 2. Verify runtime directories
-    from modules.desktop_core.lifecycle import ensure_runtime_dirs
+    from modules.desktop_core.lifecycle import acquire_single_instance_lock, ensure_runtime_dirs
     ensure_runtime_dirs()
 
     # 3. Initialize SQLite Database
@@ -83,6 +83,11 @@ def main() -> None:
 
     if args.init_db:
         logger.info("Database initialized successfully. Exiting (--init-db requested).")
+        return
+
+    # 3b. Prevent duplicate desktop instances
+    if not acquire_single_instance_lock():
+        logger.warning("Another JARVIS instance is already running. Exiting cleanly.")
         return
 
     # 4. Apply CLI overrides to settings

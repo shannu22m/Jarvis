@@ -29,6 +29,7 @@ class JarvisSettings(BaseSettings):
     jarvis_debug: bool = True
     user_name: str = "Shanmukha"
     greeting_message: str = "Hey Shanmukha."
+    user_timezone: str = "Asia/Kolkata"
 
     # ── Local LLM Backend (Ollama — 100% Free & Offline) ──────────────────────
     llm_backend: Literal["ollama"] = "ollama"
@@ -37,6 +38,7 @@ class JarvisSettings(BaseSettings):
     ollama_fast_model: str = "llama3.2:3b"
     ollama_reasoning_model: str = "qwen3:4b"
     ollama_timeout: int = 120
+    ollama_keep_alive: str = "5m"
 
     # ── Speech Recognition (Faster-Whisper — Offline) ─────────────────────────
     whisper_model: Literal["tiny", "base", "small", "medium", "large"] = "base"
@@ -56,11 +58,13 @@ class JarvisSettings(BaseSettings):
     piper_executable: str = ""  # Empty = auto-detect on PATH / .venv
     tts_rate: int = Field(default=175, ge=80, le=320)
 
-    # ── Wake Word ─────────────────────────────────────────────────────────────
+    # ── Wake Word & Audio Devices ─────────────────────────────────────────────
     wake_word_model: str = "hey_jarvis"
     wake_word_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
     mic_sample_rate: int = 16000
     mic_chunk_size: int = 1280
+    audio_input_device: int | None = None
+    audio_output_device: int | None = None
 
     # ── Database (SQLite local) ───────────────────────────────────────────────
     db_type: Literal["sqlite"] = "sqlite"
@@ -69,20 +73,27 @@ class JarvisSettings(BaseSettings):
     # ── Vector DB (ChromaDB local) ────────────────────────────────────────────
     chroma_persist_dir: str = "data/memory"
     embedding_model: str = "all-MiniLM-L6-v2"
+    memory_retention_days: int = Field(default=180, ge=7, le=3650)
 
     # ── Optional Free Official Integrations (OAuth / Personal Tokens via .env)
     github_token: str = ""
     openweather_api_key: str = ""
     google_calendar_credentials_path: str = "config/google_credentials.json"
     gmail_credentials_path: str = "config/gmail_credentials.json"
+    gmail_readonly_only: bool = True
+    calendar_readonly_only: bool = True
     default_city: str = "Hyderabad"
 
     # ── FastAPI Backend (localhost only) ──────────────────────────────────────
     backend_host: str = "127.0.0.1"
     backend_port: int = 8000
+    backend_api_token: str = ""
+    max_request_body_bytes: int = 2_000_000
+    allowed_cors_origins: str = "http://127.0.0.1:8000,http://localhost:8000"
 
     # ── Security & Permissions ────────────────────────────────────────────────
-    # Set a strong random key in .env; a per-machine key file is preferred in production
+    # Set a strong random key in .env; a DPAPI-protected local key is auto-generated otherwise.
+    # NOTE: Sensitive action confirmations are mandatory and cannot be globally bypassed.
     secret_key: str = ""
     jwt_algorithm: str = "HS256"
     jwt_expire_minutes: int = 1440

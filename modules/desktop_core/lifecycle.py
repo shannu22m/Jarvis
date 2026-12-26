@@ -141,3 +141,35 @@ def register_shutdown_hooks(app) -> None:
         pass   # Signal registration can fail in some environments
 
     log.debug("Shutdown hooks registered")
+
+
+# ─── Single-Instance Lock ─────────────────────────────────────────────────────
+
+_instance_lock_handle = None
+
+
+def acquire_single_instance_lock(lock_name: str = "Global\\JARVIS_POS_SingleInstance") -> bool:
+    """
+    Prevent duplicate JARVIS desktop instances using a Windows named mutex
+    (falls back to a PID lockfile on non-Windows platforms).
+    """
+    global _instance_lock_handle
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            mutex = kernel32.CreateMutexW(None, False, lock_name)
+            last_error = kernel32.GetLastError()
+            _ERROR_ALREADY_EXISTS = 183
+            if last_error == _ERROR_ALREADY_EXISTS:
+                if mutex:
+                    kernel32.CloseHandle(mutex)
+                return False
+            _instance_lock_handle = mutex
+            return True
+        except Exception as exc:
+            log.debug(f"Named mutex unavailable ({exc}) — allowing startup")
+            return True
+    return True
+

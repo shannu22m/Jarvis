@@ -244,7 +244,8 @@ class JarvisTTSSynthesizer:
         if channels > 1:
             audio = audio.reshape(-1, channels)
 
-        sd.play(audio, samplerate=sample_rate)
+        out_dev = getattr(settings, "audio_output_device", None)
+        sd.play(audio, samplerate=sample_rate, device=out_dev)
         duration = len(audio) / float(sample_rate)
         end_event = self._stop_event
         # Wait in small slices so stop() interrupts promptly

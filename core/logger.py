@@ -1,11 +1,14 @@
 """
-JARVIS — Loguru Logger Factory
+JARVIS — Loguru Logger Factory with Automatic Secret/PII Redaction
 
-Call setup_logger() once at startup (in run_jarvis.py).
+Call setup_logger() once at startup (in main.py).
 Then call get_logger(__name__) in every module.
 Logs go to both stderr (colored) and a daily rotating file.
 """
 
+from __future__ import annotations
+
+import re
 import sys
 from pathlib import Path
 
@@ -13,25 +16,32 @@ from loguru import logger
 
 _configured: bool = False
 
+_REDACT_RULES = [
+    (re.compile(r"(Bearer\s+)[A-Za-z0-9\-._~+/=]{12,}", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"((?:api[_-]?key|token|secret|password)\s*[=:]\s*['\"]?)([^\s'\",;}{]{6,})", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "[REDACTED_EMAIL]"),
+]
+
+
+def _redact_patcher(record: dict) -> None:
+    """Scrub tokens, secrets, passwords, and email addresses from log messages."""
+    msg = record.get("message", "")
+    if isinstance(msg, str) and msg:
+        for pattern, repl in _REDACT_RULES:
+            msg = pattern.sub(repl, msg)
+        record["message"] = msg
+
 
 def setup_logger(debug: bool = True, logs_dir: Path = Path("data/logs")) -> None:
-    """
-    Configure loguru sinks. Safe to call multiple times — configures only once.
-
-    Args:
-        debug:    If True, use DEBUG level on stderr; otherwise INFO.
-        logs_dir: Directory where daily log files are written.
-    """
+    """Configure loguru sinks once with automatic PII/secret redaction."""
     global _configured
     if _configured:
         return
 
     logs_dir.mkdir(parents=True, exist_ok=True)
-
-    # ── Remove loguru's default stderr sink ───────────────────────────────────
     logger.remove()
+    logger.configure(patcher=_redact_patcher)
 
-    # ── Colored console sink ──────────────────────────────────────────────────
     console_level = "DEBUG" if debug else "INFO"
     logger.add(
         sys.stderr,
@@ -46,15 +56,14 @@ def setup_logger(debug: bool = True, logs_dir: Path = Path("data/logs")) -> None
         enqueue=False,
     )
 
-    # ── Daily rotating file sink ──────────────────────────────────────────────
     logger.add(
         str(logs_dir / "{time:YYYY-MM-DD}.log"),
         level="DEBUG",
         format="{time:YYYY-MM-DD HH:mm:ss.SSS} | {level: <8} | {name}:{function}:{line} — {message}",
-        rotation="00:00",       # New file each day at midnight
-        retention="7 days",     # Keep 7 days of logs
-        compression="zip",      # Compress old logs
-        enqueue=True,           # Thread-safe async writes
+        rotation="00:00",
+        retention="7 days",
+        compression="zip",
+        enqueue=True,
         encoding="utf-8",
     )
 
@@ -63,13 +72,5 @@ def setup_logger(debug: bool = True, logs_dir: Path = Path("data/logs")) -> None
 
 
 def get_logger(name: str):
-    """
-    Return a contextual logger bound to *name* (typically __name__).
-
-    Usage::
-
-        from core.logger import get_logger
-        log = get_logger(__name__)
-        log.info("Hello from my module")
-    """
+    """Return a contextual logger bound to *name* (typically __name__)."""
     return logger.bind(name=name)

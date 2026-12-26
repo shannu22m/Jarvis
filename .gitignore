@@ -19,6 +19,8 @@ config/gmail_token.json
 *.key
 *.pem
 data/.jwt_secret
+data/.secrets/
+data/backups/
 
 # Testing & tooling caches
 .pytest_cache/

@@ -1,28 +1,34 @@
 """
-JARVIS — Official Free Gmail API Client (OAuth2)
-════════════════════════════════════════════════
+JARVIS — Official Free Gmail API Client (Desktop OAuth2, DPAPI Token Storage)
+═════════════════════════════════════════════════════════════════════════════
 
-Optional integration using Google's official free Gmail API v1.
-Requires user-supplied OAuth2 client secrets at GMAIL_CREDENTIALS_PATH.
-Never hardcodes credentials or stores secrets in source code.
-
-Install optional dependencies:
-    pip install google-api-python-client google-auth-oauthlib
+IMPORTANT:
+  - Uses ONLY a dedicated user-supplied Desktop OAuth client file at
+    `GMAIL_CREDENTIALS_PATH` (default: `config/gmail_credentials.json`).
+  - Does NOT touch personal browser sessions, saved cookies, or other accounts.
+  - Defaults to minimum read-only scope (`gmail.readonly`) when
+    `GMAIL_READONLY_ONLY=true`.
+  - Stores tokens encrypted via Windows DPAPI (`security.secrets_store`).
+  - Provides account identity display and disconnect/revoke functionality.
 """
 
 from __future__ import annotations
 
 import base64
+import json
 from email.message import EmailMessage
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from config.settings import settings
 from core.logger import get_logger
+from security.secrets_store import delete_secret, load_secret, store_secret
 
 log = get_logger(__name__)
 
-_SCOPES = [
+_SECRET_TOKEN_NAME = "gmail_oauth_token"
+_SCOPES_READONLY = ["https://www.googleapis.com/auth/gmail.readonly"]
+_SCOPES_FULL = [
     "https://www.googleapis.com/auth/gmail.readonly",
     "https://www.googleapis.com/auth/gmail.compose",
     "https://www.googleapis.com/auth/gmail.send",
@@ -30,26 +36,58 @@ _SCOPES = [
 
 
 class GmailClient:
-    """Official Gmail API v1 wrapper with OAuth2 authentication."""
+    """Official Gmail API v1 wrapper with separate DPAPI-encrypted OAuth2 tokens."""
 
-    def __init__(self, credentials_path: str | None = None) -> None:
+    def __init__(self, credentials_path: Optional[str] = None) -> None:
         self._creds_path = credentials_path or settings.gmail_credentials_path
         self._service = None
+        self._account_email: Optional[str] = None
+
+    @property
+    def credentials_path(self) -> Path:
+        return Path(self._creds_path)
 
     @property
     def is_configured(self) -> bool:
-        return Path(self._creds_path).exists()
+        return self.credentials_path.exists()
+
+    @property
+    def has_token(self) -> bool:
+        return load_secret(_SECRET_TOKEN_NAME) is not None
+
+    @property
+    def scopes(self) -> list[str]:
+        return _SCOPES_READONLY if settings.gmail_readonly_only else _SCOPES_FULL
+
+    def get_status(self) -> dict[str, Any]:
+        return {
+            "credentials_present": self.is_configured,
+            "connected": self.has_token,
+            "readonly_only": settings.gmail_readonly_only,
+            "account": self._account_email or ("(connected — click refresh)" if self.has_token else "Not connected"),
+            "credentials_path": str(self.credentials_path),
+        }
+
+    def disconnect(self) -> bool:
+        """Delete stored DPAPI OAuth token and clear active service."""
+        self._service = None
+        self._account_email = None
+        deleted = delete_secret(_SECRET_TOKEN_NAME)
+        legacy = self.credentials_path.parent / "gmail_token.json"
+        if legacy.exists():
+            legacy.unlink()
+            deleted = True
+        log.info("Gmail disconnected (local OAuth token removed)")
+        return deleted
 
     def _get_service(self):
         if self._service is not None:
             return self._service
 
-        creds_file = Path(self._creds_path)
-        if not creds_file.exists():
+        if not self.is_configured:
             raise FileNotFoundError(
-                f"Gmail OAuth credentials not found at '{creds_file}'. "
-                "Download credentials.json from Google Cloud Console and configure "
-                "GMAIL_CREDENTIALS_PATH in .env."
+                f"Gmail Desktop OAuth credentials not found at '{self.credentials_path}'. "
+                "Use a dedicated Gmail project account (do NOT use your personal mailbox)."
             )
 
         from google.auth.transport.requests import Request  # type: ignore
@@ -57,24 +95,39 @@ class GmailClient:
         from google_auth_oauthlib.flow import InstalledAppFlow  # type: ignore
         from googleapiclient.discovery import build  # type: ignore
 
-        token_path = creds_file.parent / "gmail_token.json"
         creds = None
-        if token_path.exists():
-            creds = Credentials.from_authorized_user_file(str(token_path), _SCOPES)
+        saved_json = load_secret(_SECRET_TOKEN_NAME)
+        if saved_json:
+            creds = Credentials.from_authorized_user_info(json.loads(saved_json), self.scopes)
+
         if not creds or not creds.valid:
             if creds and creds.expired and creds.refresh_token:
                 creds.refresh(Request())
             else:
-                flow = InstalledAppFlow.from_client_secrets_file(str(creds_file), _SCOPES)
-                creds = flow.run_local_server(port=0)
-            token_path.write_text(creds.to_json(), encoding="utf-8")
+                flow = InstalledAppFlow.from_client_secrets_file(str(self.credentials_path), self.scopes)
+                creds = flow.run_local_server(port=0, prompt="select_account")
+            store_secret(_SECRET_TOKEN_NAME, creds.to_json())
 
         self._service = build("gmail", "v1", credentials=creds)
-        log.success("Gmail API connected via OAuth2")
+        try:
+            profile = self._service.users().getProfile(userId="me").execute()
+            self._account_email = profile.get("emailAddress")
+        except Exception:
+            pass
+        log.success("Gmail API connected via dedicated OAuth2 token")
         return self._service
 
+    def get_account_identity(self) -> Optional[str]:
+        if self._account_email:
+            return self._account_email
+        if not self.has_token:
+            return None
+        service = self._get_service()
+        profile = service.users().getProfile(userId="me").execute()
+        self._account_email = profile.get("emailAddress")
+        return self._account_email
+
     def list_recent_emails(self, max_results: int = 5) -> list[dict[str, Any]]:
-        """Return subject, sender, and snippet for recent inbox messages."""
         service = self._get_service()
         resp = (
             service.users()
@@ -106,34 +159,27 @@ class GmailClient:
         return items
 
     def create_draft(self, to: str, subject: str, body: str) -> dict[str, Any]:
-        """Create an email draft without sending it."""
+        if settings.gmail_readonly_only:
+            raise PermissionError("Gmail is configured in read-only mode (GMAIL_READONLY_ONLY=true).")
         service = self._get_service()
         msg = EmailMessage()
         msg["To"] = to
         msg["Subject"] = subject
         msg.set_content(body)
         encoded = base64.urlsafe_b64encode(msg.as_bytes()).decode("utf-8")
-        return (
-            service.users()
-            .drafts()
-            .create(userId="me", body={"message": {"raw": encoded}})
-            .execute()
-        )
+        return service.users().drafts().create(userId="me", body={"message": {"raw": encoded}}).execute()
 
     def send_email(self, to: str, subject: str, body: str) -> dict[str, Any]:
-        """Send an email (callers MUST obtain explicit user approval first)."""
+        """Callers MUST obtain explicit PermissionManager approval first."""
+        if settings.gmail_readonly_only:
+            raise PermissionError("Gmail is configured in read-only mode (GMAIL_READONLY_ONLY=true).")
         service = self._get_service()
         msg = EmailMessage()
         msg["To"] = to
         msg["Subject"] = subject
         msg.set_content(body)
         encoded = base64.urlsafe_b64encode(msg.as_bytes()).decode("utf-8")
-        return (
-            service.users()
-            .messages()
-            .send(userId="me", body={"raw": encoded})
-            .execute()
-        )
+        return service.users().messages().send(userId="me", body={"raw": encoded}).execute()
 
 
 gmail_client = GmailClient()

@@ -10,14 +10,14 @@ Engine configuration (`database/session.py`):
 
 Tables defined in `database/models.py`:
 1. `users` — Local user profile (seeded with `username='admin'`, `full_name=USER_NAME`).
-2. `app_settings` — Runtime settings persisted by category/key.
-3. `conversations` — Session turns with `role`, `content`, `intent`, and `agent`.
+2. `settings` — Runtime settings persisted by category/key.
+3. `conversations` — Session turns with `role`, `content`, `intent`, and `handled_by_agent`.
 4. `memories` — Structured long-term memory records (`memory_type`, `key`, `content`, `importance_score`, `is_active`).
 5. `tasks` — Pending/completed tasks with priority, category, and due dates.
-6. `reminders` — Scheduled reminders polled by APScheduler (QTimer fallback).
-7. `finance` — Local income/expense entries (no banking automation).
+6. `reminders` — Scheduled reminders (stored in UTC, displayed in local TZ) polled by APScheduler (QTimer fallback).
+7. `finances` — Local income/expense entries (no banking automation).
 8. `health_logs` — Sensitive local health/vital/medication logs.
-9. `activities` — Audit log of system and agent activity.
+9. `activities` — Audit log of system and permission decisions (PII-redacted).
 
 ## Vector Store: ChromaDB (Local)
 Location: `data/memory/` (configured via `CHROMA_PERSIST_DIR`).

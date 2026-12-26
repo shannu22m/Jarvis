@@ -320,16 +320,17 @@ class JarvisApp(QApplication):
             log.warning(f"APScheduler failed to start ({exc}) — using QTimer fallback")
 
     def _check_reminders(self) -> None:
-        """Poll SQLite for due reminders and emit notifications safely."""
+        """Poll SQLite for due/overdue reminders, reschedule recurring ones, avoid duplicates."""
         try:
+            from ai.agents.task import compute_next_occurrence
+            from core.timezone_utils import ensure_utc, format_local, now_utc
             from database.models import Reminder
             from database.session import get_db_session
 
-            now_utc = datetime.now(timezone.utc)
-            now_naive = now_utc.replace(tzinfo=None)
+            current_utc = now_utc()
 
             with get_db_session() as session:
-                due = (
+                pending = (
                     session.query(Reminder)
                     .filter(
                         Reminder.is_triggered == False,  # noqa: E712
@@ -337,22 +338,34 @@ class JarvisApp(QApplication):
                     )
                     .all()
                 )
-                for reminder in due:
-                    remind_at = reminder.remind_at
-                    if remind_at is None:
+                for reminder in pending:
+                    if reminder.remind_at is None:
                         continue
-                    # Normalize naive vs aware datetimes from SQLite
-                    if remind_at.tzinfo is None:
-                        is_due = remind_at <= now_naive
-                    else:
-                        is_due = remind_at <= now_utc
-
-                    if is_due:
+                    due_utc = ensure_utc(reminder.remind_at, assume_local=False)
+                    if due_utc <= current_utc:
+                        overdue = (current_utc - due_utc).total_seconds() > 300
                         reminder.is_triggered = True
-                        log.info(f"Reminder triggered: '{reminder.title}'")
-                        self._sig.reminder_due.emit(
-                            reminder.title,
-                            reminder.message or reminder.title,
-                        )
+                        label = f"{reminder.title} (overdue)" if overdue else reminder.title
+                        msg = reminder.message or f"Scheduled for {format_local(due_utc, '%I:%M %p')}"
+                        log.info(f"Reminder triggered: '{label}'")
+                        self._sig.reminder_due.emit(label, msg)
+
+                        # Schedule next occurrence for recurring reminders
+                        next_utc = compute_next_occurrence(due_utc, reminder.recurrence or "none")
+                        if next_utc is not None:
+                            while next_utc <= current_utc:
+                                stepped = compute_next_occurrence(next_utc, reminder.recurrence)
+                                if stepped is None:
+                                    break
+                                next_utc = stepped
+                            session.add(
+                                Reminder(
+                                    user_id=reminder.user_id,
+                                    title=reminder.title,
+                                    message=reminder.message,
+                                    remind_at=next_utc,
+                                    recurrence=reminder.recurrence,
+                                )
+                            )
         except Exception as exc:
-            log.debug(f"Reminder check error: {exc}")
+            log.debug(f"Reminder check error: {type(exc).__name__}")

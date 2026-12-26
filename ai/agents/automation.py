@@ -210,7 +210,7 @@ class AutomationAgent:
         approved = permission_manager.require_approval(
             action="Type Text",
             description=f"Type the following text into the currently focused window:\n\"{to_type}\"",
-            category="system_command",
+            category="type_text",
         )
         if not approved:
             return "Typing cancelled (confirmation required)."

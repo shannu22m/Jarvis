@@ -8,16 +8,23 @@
 - **13-Section Futuristic Dashboard:** Arc Reactor visualizer, Home, Voice Assistant, AI Agents, Memory Center, Task Manager, Document Manager (local RAG), Learning Center, Career Center, Finance Manager, Health Manager, Communication Center, System Monitor, and Settings.
 
 ## Quick Start
-See [docs/user_guide.md](docs/user_guide.md) for complete setup instructions, [docs/architecture.md](docs/architecture.md) for the system design, and [PROJECT_STATUS.md](PROJECT_STATUS.md) for verified module status.
+Run the one-click launcher (uses existing `.venv`, does not reinstall packages or re-download models):
 
 ```powershell
-.venv\Scripts\activate
-pip install -r requirements.txt
-python main.py --init-db
-python main.py
+.\start_jarvis.bat
 ```
+
+Or run diagnostics / manual commands:
+```powershell
+.\.venv\Scripts\python.exe check_system.py
+.\.venv\Scripts\python.exe main.py --init-db
+.\.venv\Scripts\python.exe main.py
+```
+
+Documentation: [docs/user_guide.md](docs/user_guide.md), [docs/architecture.md](docs/architecture.md), [docs/security.md](docs/security.md), [docs/google_oauth_setup.md](docs/google_oauth_setup.md), [docs/troubleshooting.md](docs/troubleshooting.md), and [FINAL_AUDIT_REPORT.md](FINAL_AUDIT_REPORT.md).
 
 ## Testing
 ```powershell
-pytest
+.\.venv\Scripts\python.exe -m pytest -v --tb=short
 ```
+All tests run in isolated temporary SQLite, ChromaDB, and DPAPI storage (`tests/conftest.py`).

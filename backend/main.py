@@ -1,61 +1,123 @@
 """
-JARVIS — FastAPI Backend Server
-════════════════════════════════
+JARVIS — FastAPI Local Backend Server (Authenticated & Hardened)
+════════════════════════════════════════════════════════════════
 
-Internal REST API server providing:
-  - Conversation API (text-mode)
-  - Memory management APIs
-  - Task & reminder APIs
-  - Health & finance APIs
-  - Dashboard data APIs
-  - System status & monitoring
-
-Runs on http://127.0.0.1:8000 internally.
-Used by the dashboard UI and external integrations.
+Security controls:
+  - Bound to localhost (`127.0.0.1`) by default
+  - Bearer token authentication required on ALL `/api/v1/*` endpoints
+    (only `GET /` and `GET /health` are unauthenticated liveness probes)
+  - Constant-time token verification (`secrets`/`hmac.compare_digest`)
+  - Restricted localhost-only CORS origins (no wildcards)
+  - Request body size limit middleware
+  - Pydantic input validation and safe error responses (no stack traces)
 """
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Optional
 
 import psutil
-from fastapi import FastAPI, HTTPException, Depends
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 
+from config.constants import APP_VERSION
 from config.settings import settings
 from core.logger import get_logger
 from core.state_manager import state_manager
-from database.models import Activity, AppSetting, Conversation, Finance, HealthLog, Memory, Reminder, Task, User
+from core.timezone_utils import to_local
+from database.models import (
+    Activity,
+    AppSetting,
+    Conversation,
+    Finance,
+    HealthLog,
+    Memory,
+    Reminder,
+    Task,
+)
 from database.session import get_db_session
+from security.auth import verify_api_token
 
 log = get_logger(__name__)
 
 # ── FastAPI App ───────────────────────────────────────────────────────────────
 app = FastAPI(
     title="JARVIS Internal API",
-    description="AI-Powered Personal Operating System Backend API",
-    version="1.0.0",
+    description="Local-only authenticated API for JARVIS Personal Operating System",
+    version=APP_VERSION,
     docs_url="/docs",
     redoc_url="/redoc",
 )
 
+# Restrict CORS strictly to configured localhost origins
+_cors_origins = [
+    o.strip() for o in (settings.allowed_cors_origins or "").split(",") if o.strip()
+] or ["http://127.0.0.1:8000", "http://localhost:8000"]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=_cors_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "DELETE"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 
-# ── Pydantic Schemas ──────────────────────────────────────────────────────────
+# ── Request Body Size Guard ───────────────────────────────────────────────────
+@app.middleware("http")
+async def limit_request_body_size(request: Request, call_next):
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > settings.max_request_body_bytes:
+                return JSONResponse(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    content={"detail": "Request payload exceeds allowed size limit."},
+                )
+        except ValueError:
+            return JSONResponse(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                content={"detail": "Invalid Content-Length header."},
+            )
+    return await call_next(request)
 
+
+# ── Global Safe Exception Handler ─────────────────────────────────────────────
+@app.exception_handler(Exception)
+async def safe_exception_handler(_request: Request, exc: Exception):
+    log.error(f"Unhandled API error: {type(exc).__name__}")
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "An internal server error occurred."},
+    )
+
+
+# ── Bearer Auth Dependency ────────────────────────────────────────────────────
+def require_api_auth(authorization: Optional[str] = Header(default=None)) -> None:
+    """Require valid `Authorization: Bearer <token>` on all private endpoints."""
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing or invalid Bearer authentication token.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    token = authorization[7:].strip()
+    if not verify_api_token(token):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Unauthorized API token.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
+# ── Pydantic Request/Response Schemas ─────────────────────────────────────────
 class ChatRequest(BaseModel):
-    message: str
-    session_id: Optional[str] = None
-    user_id: int = 1
+    message: str = Field(..., min_length=1, max_length=8000)
+    session_id: Optional[str] = Field(default=None, max_length=64)
+    user_id: int = Field(default=1, ge=1)
 
 
 class ChatResponse(BaseModel):
@@ -65,57 +127,86 @@ class ChatResponse(BaseModel):
 
 
 class TaskCreate(BaseModel):
-    title: str
-    description: Optional[str] = None
-    priority: str = "medium"
+    title: str = Field(..., min_length=1, max_length=250)
+    description: Optional[str] = Field(default=None, max_length=2000)
+    priority: str = Field(default="medium", pattern="^(low|medium|high|urgent)$")
     due_date: Optional[datetime] = None
-    category: Optional[str] = None
+    category: Optional[str] = Field(default=None, max_length=100)
 
 
 class ReminderCreate(BaseModel):
-    title: str
-    message: Optional[str] = None
+    title: str = Field(..., min_length=1, max_length=250)
+    message: Optional[str] = Field(default=None, max_length=1000)
     remind_at: datetime
-    recurrence: str = "none"
+    recurrence: str = Field(default="none", pattern="^(none|daily|weekly|monthly)$")
 
 
 class FinanceCreate(BaseModel):
-    transaction_type: str
-    category: str
-    amount: float
-    currency: str = "INR"
-    description: Optional[str] = None
+    transaction_type: str = Field(..., pattern="^(income|expense)$")
+    category: str = Field(..., min_length=1, max_length=100)
+    amount: float = Field(..., gt=0, le=1_000_000_000)
+    currency: str = Field(default="INR", min_length=1, max_length=10)
+    description: Optional[str] = Field(default=None, max_length=500)
 
 
 class HealthLogCreate(BaseModel):
-    log_type: str
-    metric_name: str
-    metric_value: str
-    unit: Optional[str] = None
-    notes: Optional[str] = None
+    log_type: str = Field(..., min_length=1, max_length=80)
+    metric_name: str = Field(..., min_length=1, max_length=120)
+    metric_value: str = Field(..., min_length=1, max_length=200)
+    unit: Optional[str] = Field(default=None, max_length=32)
+    notes: Optional[str] = Field(default=None, max_length=1000)
 
 
 class MemoryCreate(BaseModel):
-    key: str
-    content: str
-    memory_type: str = "long_term"
-    importance: float = 0.5
+    key: str = Field(..., min_length=1, max_length=200)
+    content: str = Field(..., min_length=1, max_length=4000)
+    memory_type: str = Field(default="long_term", pattern="^(preference|fact|episodic|long_term|short_term)$")
+    importance: float = Field(default=0.5, ge=0.0, le=1.0)
 
 
-# ── System Routes ─────────────────────────────────────────────────────────────
+class MemoryUpdate(BaseModel):
+    content: str = Field(..., min_length=1, max_length=4000)
+    importance: Optional[float] = Field(default=None, ge=0.0, le=1.0)
 
+
+class SettingUpdate(BaseModel):
+    value: str = Field(..., max_length=500)
+
+
+# Protected settings cannot be weakened over the API
+_PROTECTED_SETTING_KEYS = frozenset({
+    "mandatory_confirmation",
+    "require_action_confirmation",
+})
+
+
+# ── Public Liveness Probes ────────────────────────────────────────────────────
 @app.get("/", tags=["System"])
 async def root():
-    return {"name": "JARVIS API", "version": "1.0.0", "status": "running"}
+    return {"name": "JARVIS API", "version": APP_VERSION, "status": "running"}
 
 
-@app.get("/api/v1/status", tags=["System"])
+@app.get("/health", tags=["System"])
+async def health():
+    return {"status": "ok"}
+
+
+# ── Authenticated System Routes ───────────────────────────────────────────────
+@app.get("/api/v1/auth/verify", tags=["System"], dependencies=[Depends(require_api_auth)])
+async def verify_auth():
+    return {"authenticated": True}
+
+
+@app.get("/api/v1/status", tags=["System"], dependencies=[Depends(require_api_auth)])
 async def system_status():
-    """Return system health, resource usage, and JARVIS state."""
-    cpu = psutil.cpu_percent(interval=0.1)
+    """Return system health, resource usage, Ollama, and JARVIS state."""
+    from ai.llm.client import llm
+
+    cpu = psutil.cpu_percent(interval=0.05)
     mem = psutil.virtual_memory()
     battery = psutil.sensors_battery()
     disk = psutil.disk_usage("/")
+    ollama_models = llm.list_models()
 
     return {
         "jarvis_state": state_manager.label,
@@ -128,35 +219,35 @@ async def system_status():
         "battery_plugged": battery.power_plugged if battery else None,
         "llm_backend": settings.llm_backend,
         "llm_model": settings.ollama_model,
+        "ollama_available": len(ollama_models) > 0,
+        "ollama_models": ollama_models,
+        "timezone": settings.user_timezone,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
 
-# ── Chat / Conversation Routes ─────────────────────────────────────────────────
-
-@app.post("/api/v1/chat", response_model=ChatResponse, tags=["Conversation"])
+# ── Chat / Conversation Routes ────────────────────────────────────────────────
+@app.post("/api/v1/chat", response_model=ChatResponse, tags=["Conversation"], dependencies=[Depends(require_api_auth)])
 async def chat(request: ChatRequest):
-    """Send a message to the JARVIS Master Agent and get a response."""
-    try:
-        from ai.agents.master import MasterAgent
-        agent = MasterAgent(user_id=request.user_id)
-        if request.session_id:
-            agent._session_id = request.session_id
+    from ai.agents.master import MasterAgent
 
-        response = agent.process(request.message)
-        return ChatResponse(
-            response=response,
-            intent="GENERAL",
-            session_id=agent.session_id,
-        )
-    except Exception as exc:
-        log.error(f"Chat API error: {exc}")
-        raise HTTPException(status_code=500, detail=str(exc))
+    agent = MasterAgent(user_id=request.user_id)
+    if request.session_id:
+        agent._session_id = request.session_id
+    intent = agent._classify_intent(request.message)
+    response = agent.process(request.message)
+    return ChatResponse(
+        response=response,
+        intent=intent,
+        session_id=agent.session_id,
+    )
 
 
-@app.get("/api/v1/conversations", tags=["Conversation"])
-async def get_conversations(session_id: Optional[str] = None, limit: int = 50):
-    """Retrieve conversation history."""
+@app.get("/api/v1/conversations", tags=["Conversation"], dependencies=[Depends(require_api_auth)])
+async def get_conversations(
+    session_id: Optional[str] = Query(default=None, max_length=64),
+    limit: int = Query(default=50, ge=1, le=200),
+):
     with get_db_session() as session:
         q = session.query(Conversation).order_by(Conversation.created_at.desc())
         if session_id:
@@ -166,21 +257,21 @@ async def get_conversations(session_id: Optional[str] = None, limit: int = 50):
 
 
 # ── Task Routes ───────────────────────────────────────────────────────────────
-
-@app.get("/api/v1/tasks", tags=["Tasks"])
-async def list_tasks(status: Optional[str] = None, limit: int = 50):
-    """List all tasks, optionally filtered by status."""
+@app.get("/api/v1/tasks", tags=["Tasks"], dependencies=[Depends(require_api_auth)])
+async def list_tasks(
+    task_status: Optional[str] = Query(default=None, alias="status", max_length=32),
+    limit: int = Query(default=50, ge=1, le=200),
+):
     with get_db_session() as session:
         q = session.query(Task).order_by(Task.created_at.desc())
-        if status:
-            q = q.filter(Task.status == status)
+        if task_status:
+            q = q.filter(Task.status == task_status)
         rows = q.limit(limit).all()
         return [r.to_dict() for r in rows]
 
 
-@app.post("/api/v1/tasks", tags=["Tasks"])
+@app.post("/api/v1/tasks", tags=["Tasks"], dependencies=[Depends(require_api_auth)])
 async def create_task(task: TaskCreate):
-    """Create a new task."""
     with get_db_session() as session:
         new_task = Task(
             title=task.title,
@@ -195,9 +286,8 @@ async def create_task(task: TaskCreate):
         return new_task.to_dict()
 
 
-@app.put("/api/v1/tasks/{task_id}/complete", tags=["Tasks"])
+@app.put("/api/v1/tasks/{task_id}/complete", tags=["Tasks"], dependencies=[Depends(require_api_auth)])
 async def complete_task(task_id: int):
-    """Mark a task as completed."""
     with get_db_session() as session:
         task = session.query(Task).filter_by(id=task_id).first()
         if not task:
@@ -207,9 +297,8 @@ async def complete_task(task_id: int):
         return task.to_dict()
 
 
-@app.delete("/api/v1/tasks/{task_id}", tags=["Tasks"])
+@app.delete("/api/v1/tasks/{task_id}", tags=["Tasks"], dependencies=[Depends(require_api_auth)])
 async def delete_task(task_id: int):
-    """Delete a task."""
     with get_db_session() as session:
         task = session.query(Task).filter_by(id=task_id).first()
         if not task:
@@ -219,10 +308,8 @@ async def delete_task(task_id: int):
 
 
 # ── Reminder Routes ───────────────────────────────────────────────────────────
-
-@app.get("/api/v1/reminders", tags=["Reminders"])
+@app.get("/api/v1/reminders", tags=["Reminders"], dependencies=[Depends(require_api_auth)])
 async def list_reminders():
-    """List all pending reminders."""
     with get_db_session() as session:
         rows = (
             session.query(Reminder)
@@ -230,17 +317,25 @@ async def list_reminders():
             .order_by(Reminder.remind_at.asc())
             .all()
         )
-        return [r.to_dict() for r in rows]
+        result = []
+        for r in rows:
+            item = r.to_dict()
+            if r.remind_at:
+                item["remind_at_local"] = to_local(r.remind_at).isoformat()
+            result.append(item)
+        return result
 
 
-@app.post("/api/v1/reminders", tags=["Reminders"])
+@app.post("/api/v1/reminders", tags=["Reminders"], dependencies=[Depends(require_api_auth)])
 async def create_reminder(reminder: ReminderCreate):
-    """Create a new reminder."""
+    from core.timezone_utils import ensure_utc
+
+    remind_utc = ensure_utc(reminder.remind_at, assume_local=True)
     with get_db_session() as session:
         new_rem = Reminder(
             title=reminder.title,
             message=reminder.message,
-            remind_at=reminder.remind_at,
+            remind_at=remind_utc,
             recurrence=reminder.recurrence,
         )
         session.add(new_rem)
@@ -248,11 +343,22 @@ async def create_reminder(reminder: ReminderCreate):
         return new_rem.to_dict()
 
 
-# ── Finance Routes ────────────────────────────────────────────────────────────
+@app.delete("/api/v1/reminders/{reminder_id}", tags=["Reminders"], dependencies=[Depends(require_api_auth)])
+async def cancel_reminder(reminder_id: int):
+    with get_db_session() as session:
+        rem = session.query(Reminder).filter_by(id=reminder_id).first()
+        if not rem:
+            raise HTTPException(status_code=404, detail="Reminder not found")
+        rem.is_dismissed = True
+        return {"message": "Reminder cancelled"}
 
-@app.get("/api/v1/finances", tags=["Finance"])
-async def list_finances(transaction_type: Optional[str] = None, limit: int = 100):
-    """List financial transactions."""
+
+# ── Finance Routes ────────────────────────────────────────────────────────────
+@app.get("/api/v1/finances", tags=["Finance"], dependencies=[Depends(require_api_auth)])
+async def list_finances(
+    transaction_type: Optional[str] = Query(default=None, pattern="^(income|expense)$"),
+    limit: int = Query(default=100, ge=1, le=500),
+):
     with get_db_session() as session:
         q = session.query(Finance).order_by(Finance.transaction_date.desc())
         if transaction_type:
@@ -261,9 +367,8 @@ async def list_finances(transaction_type: Optional[str] = None, limit: int = 100
         return [r.to_dict() for r in rows]
 
 
-@app.post("/api/v1/finances", tags=["Finance"])
+@app.post("/api/v1/finances", tags=["Finance"], dependencies=[Depends(require_api_auth)])
 async def create_finance_entry(entry: FinanceCreate):
-    """Log a new financial transaction."""
     with get_db_session() as session:
         fin = Finance(
             transaction_type=entry.transaction_type,
@@ -278,17 +383,14 @@ async def create_finance_entry(entry: FinanceCreate):
         return fin.to_dict()
 
 
-@app.get("/api/v1/finances/summary", tags=["Finance"])
+@app.get("/api/v1/finances/summary", tags=["Finance"], dependencies=[Depends(require_api_auth)])
 async def finance_summary():
-    """Get spending summary by category."""
     with get_db_session() as session:
         expenses = session.query(Finance).filter_by(transaction_type="expense").all()
         income = session.query(Finance).filter_by(transaction_type="income").all()
-
         exp_by_cat: dict[str, float] = {}
         for e in expenses:
-            exp_by_cat[e.category] = exp_by_cat.get(e.category, 0) + e.amount
-
+            exp_by_cat[e.category] = exp_by_cat.get(e.category, 0.0) + e.amount
         return {
             "total_expenses": sum(e.amount for e in expenses),
             "total_income": sum(i.amount for i in income),
@@ -298,10 +400,11 @@ async def finance_summary():
 
 
 # ── Health Routes ─────────────────────────────────────────────────────────────
-
-@app.get("/api/v1/health-logs", tags=["Health"])
-async def list_health_logs(log_type: Optional[str] = None, limit: int = 50):
-    """List health log entries."""
+@app.get("/api/v1/health-logs", tags=["Health"], dependencies=[Depends(require_api_auth)])
+async def list_health_logs(
+    log_type: Optional[str] = Query(default=None, max_length=80),
+    limit: int = Query(default=50, ge=1, le=200),
+):
     with get_db_session() as session:
         q = session.query(HealthLog).order_by(HealthLog.recorded_at.desc())
         if log_type:
@@ -310,9 +413,8 @@ async def list_health_logs(log_type: Optional[str] = None, limit: int = 50):
         return [r.to_dict() for r in rows]
 
 
-@app.post("/api/v1/health-logs", tags=["Health"])
+@app.post("/api/v1/health-logs", tags=["Health"], dependencies=[Depends(require_api_auth)])
 async def create_health_log(entry: HealthLogCreate):
-    """Log a new health entry."""
     with get_db_session() as session:
         log_entry = HealthLog(
             log_type=entry.log_type,
@@ -328,10 +430,11 @@ async def create_health_log(entry: HealthLogCreate):
 
 
 # ── Memory Routes ─────────────────────────────────────────────────────────────
-
-@app.get("/api/v1/memories", tags=["Memory"])
-async def list_memories(memory_type: Optional[str] = None, limit: int = 50):
-    """List stored memories."""
+@app.get("/api/v1/memories", tags=["Memory"], dependencies=[Depends(require_api_auth)])
+async def list_memories(
+    memory_type: Optional[str] = Query(default=None, max_length=40),
+    limit: int = Query(default=50, ge=1, le=200),
+):
     with get_db_session() as session:
         q = session.query(Memory).filter_by(is_active=True).order_by(Memory.importance_score.desc())
         if memory_type:
@@ -340,10 +443,10 @@ async def list_memories(memory_type: Optional[str] = None, limit: int = 50):
         return [r.to_dict() for r in rows]
 
 
-@app.post("/api/v1/memories", tags=["Memory"])
+@app.post("/api/v1/memories", tags=["Memory"], dependencies=[Depends(require_api_auth)])
 async def create_memory(entry: MemoryCreate):
-    """Store a new memory."""
     from ai.memory.store import memory_store
+
     doc_id = memory_store.remember(
         key=entry.key,
         content=entry.content,
@@ -353,26 +456,47 @@ async def create_memory(entry: MemoryCreate):
     return {"doc_id": doc_id, "key": entry.key, "status": "stored"}
 
 
-@app.post("/api/v1/memories/search", tags=["Memory"])
-async def search_memories(query: str, top_k: int = 5):
-    """Semantic memory search."""
+@app.put("/api/v1/memories/{memory_id}", tags=["Memory"], dependencies=[Depends(require_api_auth)])
+async def update_memory(memory_id: int, entry: MemoryUpdate):
     from ai.memory.store import memory_store
+
+    ok = memory_store.update_memory(memory_id, entry.content, importance=entry.importance)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Memory not found")
+    return {"updated": True, "id": memory_id}
+
+
+@app.delete("/api/v1/memories/{memory_id}", tags=["Memory"], dependencies=[Depends(require_api_auth)])
+async def delete_memory(memory_id: int):
+    from ai.memory.store import memory_store
+
+    ok = memory_store.delete_memory(memory_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Memory not found")
+    return {"deleted": True, "id": memory_id}
+
+
+@app.post("/api/v1/memories/search", tags=["Memory"], dependencies=[Depends(require_api_auth)])
+async def search_memories(
+    query: str = Query(..., min_length=1, max_length=500),
+    top_k: int = Query(default=5, ge=1, le=25),
+):
+    from ai.memory.store import memory_store
+
     results = memory_store.recall(query, top_k=top_k)
     return {"results": results}
 
 
-@app.get("/api/v1/memories/stats", tags=["Memory"])
+@app.get("/api/v1/memories/stats", tags=["Memory"], dependencies=[Depends(require_api_auth)])
 async def memory_stats():
-    """Memory system statistics."""
     from ai.memory.store import memory_store
+
     return memory_store.get_stats()
 
 
 # ── Activity / Audit Routes ───────────────────────────────────────────────────
-
-@app.get("/api/v1/activities", tags=["Monitoring"])
-async def list_activities(limit: int = 100):
-    """List recent system activities."""
+@app.get("/api/v1/activities", tags=["Monitoring"], dependencies=[Depends(require_api_auth)])
+async def list_activities(limit: int = Query(default=100, ge=1, le=500)):
     with get_db_session() as session:
         rows = (
             session.query(Activity)
@@ -384,22 +508,24 @@ async def list_activities(limit: int = 100):
 
 
 # ── Settings Routes ───────────────────────────────────────────────────────────
-
-@app.get("/api/v1/settings", tags=["Settings"])
+@app.get("/api/v1/settings", tags=["Settings"], dependencies=[Depends(require_api_auth)])
 async def list_settings():
-    """List all application settings."""
     with get_db_session() as session:
         rows = session.query(AppSetting).all()
         return [r.to_dict() for r in rows]
 
 
-@app.put("/api/v1/settings/{key}", tags=["Settings"])
-async def update_setting(key: str, value: str):
-    """Update a setting value."""
+@app.put("/api/v1/settings/{key}", tags=["Settings"], dependencies=[Depends(require_api_auth)])
+async def update_setting(key: str, payload: SettingUpdate):
+    if key.lower() in _PROTECTED_SETTING_KEYS:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Security confirmation requirements cannot be modified.",
+        )
     with get_db_session() as session:
         setting = session.query(AppSetting).filter_by(key=key).first()
         if not setting:
             raise HTTPException(status_code=404, detail=f"Setting '{key}' not found")
-        setting.value = value
+        setting.value = payload.value
         setting.updated_at = datetime.now(timezone.utc)
         return setting.to_dict()

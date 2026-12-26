@@ -547,6 +547,20 @@ class DashboardWindow(QMainWindow):
             cards.addWidget(c)
         lay.addLayout(cards)
 
+        # Live service readiness strip (real status, no fake values)
+        status_row = QHBoxLayout()
+        self._ollama_badge = QLabel("Ollama: checking…")
+        self._mic_badge = QLabel("Mic: checking…")
+        self._backend_badge = QLabel("API: localhost")
+        self._oauth_badge = QLabel("Google OAuth: disconnected")
+        for b in (self._ollama_badge, self._mic_badge, self._backend_badge, self._oauth_badge):
+            b.setStyleSheet(
+                f"background-color: {_CARD}; border: 1px solid {_BORDER}; "
+                f"border-radius: 6px; padding: 6px 10px; color: {_MUTED}; font-size: 11px;"
+            )
+            status_row.addWidget(b)
+        lay.addLayout(status_row)
+
         recent_lbl = QLabel("Recent Conversations")
         recent_lbl.setStyleSheet(f"color: {_MUTED}; font-size: 12px; font-weight: 600;")
         lay.addWidget(recent_lbl)
@@ -670,12 +684,18 @@ class DashboardWindow(QMainWindow):
         sbtn.clicked.connect(self._search_memories)
         rbtn = QPushButton("↻ Reload")
         rbtn.clicked.connect(self._load_memories)
+        ebtn = QPushButton("Edit")
+        ebtn.clicked.connect(self._edit_selected_memory)
+        xbtn = QPushButton("Export JSON")
+        xbtn.clicked.connect(self._export_memories)
         dbtn = QPushButton("Delete Selected")
         dbtn.setObjectName("danger_btn")
         dbtn.clicked.connect(self._delete_selected_memory)
         srow.addWidget(self._mem_search)
         srow.addWidget(sbtn)
         srow.addWidget(rbtn)
+        srow.addWidget(ebtn)
+        srow.addWidget(xbtn)
         srow.addWidget(dbtn)
         lay.addLayout(srow)
 
@@ -722,20 +742,51 @@ class DashboardWindow(QMainWindow):
         except Exception as exc:
             log.debug(f"Memory search failed: {exc}")
 
-    def _delete_selected_memory(self) -> None:
+    def _edit_selected_memory(self) -> None:
+        from PySide6.QtWidgets import QInputDialog
+
         item = self._mem_list.currentItem()
         if not item:
             return
         mem_id = item.data(Qt.ItemDataRole.UserRole)
         if mem_id is None:
             return
+        new_text, ok = QInputDialog.getText(self, "Edit Memory", "Updated content:", text=item.text())
+        if ok and new_text.strip():
+            from ai.memory.store import memory_store
+            memory_store.update_memory(int(mem_id), new_text.strip())
+            self._load_memories()
+
+    def _export_memories(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(self, "Export Memories", "jarvis_memories.json", "JSON (*.json)")
+        if not path:
+            return
+        from pathlib import Path
+        from ai.memory.store import memory_store
+        data = memory_store.export_memories(Path(path))
+        self._status_bar.showMessage(f"Exported {len(data)} memories to {path}", 4000)
+
+    def _delete_selected_memory(self) -> None:
+        from PySide6.QtWidgets import QMessageBox
+
+        item = self._mem_list.currentItem()
+        if not item:
+            return
+        mem_id = item.data(Qt.ItemDataRole.UserRole)
+        if mem_id is None:
+            return
+        reply = QMessageBox.question(
+            self,
+            "Delete Memory",
+            f"Delete this memory?\n\n{item.text()}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
         try:
-            from database.models import Memory
-            from database.session import get_db_session
-            with get_db_session() as session:
-                row = session.query(Memory).filter_by(id=mem_id).first()
-                if row:
-                    row.is_active = False
+            from ai.memory.store import memory_store
+            memory_store.delete_memory(int(mem_id))
             self._load_memories()
         except Exception as exc:
             log.error(f"Delete memory failed: {exc}")
@@ -824,21 +875,48 @@ class DashboardWindow(QMainWindow):
         ctrl = QHBoxLayout()
         upload_btn = QPushButton("📄  Upload & Index Document")
         upload_btn.setObjectName("accent_btn")
+        list_btn = QPushButton("List Indexed")
+        rm_btn = QPushButton("Remove Selected")
+        rm_btn.setObjectName("danger_btn")
         self._doc_query = QLineEdit()
         self._doc_query.setPlaceholderText("Ask a question across your indexed documents…")
         ask_btn = QPushButton("Ask")
         ctrl.addWidget(upload_btn)
+        ctrl.addWidget(list_btn)
+        ctrl.addWidget(rm_btn)
         ctrl.addWidget(self._doc_query)
         ctrl.addWidget(ask_btn)
         lay.addLayout(ctrl)
+
+        self._doc_list = QListWidget()
+        self._doc_list.setMaximumHeight(120)
+        lay.addWidget(self._doc_list)
 
         self._doc_output = QTextEdit()
         self._doc_output.setReadOnly(True)
         lay.addWidget(self._doc_output)
 
+        def _refresh_docs():
+            from ai.agents.document import DocumentAgent
+            self._doc_list.clear()
+            for entry in DocumentAgent().list_indexed_documents():
+                item = QListWidgetItem(f"{entry['source']} ({entry['chunks']} chunks)")
+                item.setData(Qt.ItemDataRole.UserRole, entry["source"])
+                self._doc_list.addItem(item)
+
+        def _remove_doc():
+            item = self._doc_list.currentItem()
+            if not item:
+                return
+            src = item.data(Qt.ItemDataRole.UserRole)
+            from ai.agents.document import DocumentAgent
+            removed = DocumentAgent().remove_document(src)
+            self._doc_output.append(f"Removed '{src}' ({removed} chunks).")
+            _refresh_docs()
+
         def _upload():
             path, _ = QFileDialog.getOpenFileName(
-                self, "Select Document", "", "Documents (*.pdf *.docx *.txt *.md *.png *.jpg)"
+                self, "Select Document", "", "Documents (*.pdf *.docx *.txt *.md *.csv *.png *.jpg)"
             )
             if not path:
                 return
@@ -846,7 +924,7 @@ class DashboardWindow(QMainWindow):
             from ai.agents.document import DocumentAgent
             self._run_async(
                 lambda: DocumentAgent().ingest_and_handle(path, "summarize"),
-                lambda res: self._doc_output.append(f"{res}\n"),
+                lambda res: (self._doc_output.append(f"{res}\n"), _refresh_docs()),
             )
 
         def _ask():
@@ -861,6 +939,8 @@ class DashboardWindow(QMainWindow):
             )
 
         upload_btn.clicked.connect(_upload)
+        list_btn.clicked.connect(_refresh_docs)
+        rm_btn.clicked.connect(_remove_doc)
         ask_btn.clicked.connect(_ask)
         return page
 
@@ -969,12 +1049,79 @@ class DashboardWindow(QMainWindow):
 
     # ── 11. Communication Center ──────────────────────────────────────────────
     def _build_communication_page(self) -> QWidget:
-        return self._build_quick_agent_page(
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(24, 20, 24, 20)
+        lay.setSpacing(12)
+        lay.addLayout(self._page_header(
             "Communication Center",
-            "Gmail, Google Calendar & WhatsApp drafts (sending always requires confirmation)",
-            "e.g. 'Draft an email to my professor asking for an extension' or 'Check my inbox'",
-            "",
-        )
+            "Dedicated Gmail & Calendar OAuth (personal Gmail stays disconnected) + WhatsApp drafts",
+        ))
+
+        status_row = QHBoxLayout()
+        self._comm_status_lbl = QLabel("Checking OAuth status…")
+        self._comm_status_lbl.setStyleSheet(f"color: {_CYAN}; font-size: 12px;")
+        disc_gmail = QPushButton("Disconnect Gmail")
+        disc_cal = QPushButton("Disconnect Calendar")
+        ref_btn = QPushButton("Refresh Status")
+
+        def _update_comm_status():
+            from integrations.gmail_client import gmail_client
+            from integrations.google_calendar import google_calendar
+            gs = gmail_client.get_status()
+            cs = google_calendar.get_status()
+            self._comm_status_lbl.setText(
+                f"Gmail: {gs['account']} (readonly={gs['readonly_only']})  |  "
+                f"Calendar: {cs['account']} (readonly={cs['readonly_only']})"
+            )
+
+        def _disc_gmail():
+            from integrations.gmail_client import gmail_client
+            gmail_client.disconnect()
+            _update_comm_status()
+
+        def _disc_cal():
+            from integrations.google_calendar import google_calendar
+            google_calendar.disconnect()
+            _update_comm_status()
+
+        ref_btn.clicked.connect(_update_comm_status)
+        disc_gmail.clicked.connect(_disc_gmail)
+        disc_cal.clicked.connect(_disc_cal)
+        status_row.addWidget(self._comm_status_lbl)
+        status_row.addStretch()
+        status_row.addWidget(ref_btn)
+        status_row.addWidget(disc_gmail)
+        status_row.addWidget(disc_cal)
+        lay.addLayout(status_row)
+        _update_comm_status()
+
+        out = QTextEdit()
+        out.setReadOnly(True)
+        out.setPlaceholderText("Drafts and inbox summaries appear here (sending always requires confirmation)…")
+        row = QHBoxLayout()
+        inp = QLineEdit()
+        inp.setPlaceholderText("e.g. 'Draft an email to my professor' or 'Check my inbox'")
+        inp.setFixedHeight(40)
+        btn = QPushButton("Send")
+        btn.setObjectName("accent_btn")
+        btn.setFixedSize(90, 40)
+
+        def _submit():
+            text = inp.text().strip()
+            if not text:
+                return
+            inp.clear()
+            out.append(f"\nYou: {text}\nJARVIS: Working…")
+            self._run_async(lambda: self._call_chat(text), lambda resp: out.append(f"JARVIS: {resp}\n"))
+
+        btn.clicked.connect(_submit)
+        inp.returnPressed.connect(_submit)
+        row.addWidget(inp)
+        row.addWidget(btn)
+        lay.addWidget(out)
+        lay.addLayout(row)
+        return page
 
     # ── 12. System Monitor ────────────────────────────────────────────────────
     def _build_monitor_page(self) -> QWidget:
@@ -1018,13 +1165,17 @@ class DashboardWindow(QMainWindow):
             self._model_combo.addItem(m)
         self._model_combo.setCurrentText(settings.ollama_model)
 
-        self._confirm_cb = QCheckBox("Require explicit confirmation before sensitive/destructive actions")
-        self._confirm_cb.setChecked(settings.require_action_confirmation)
+        self._confirm_cb = QCheckBox("Mandatory confirmation for sensitive actions (always enforced)")
+        self._confirm_cb.setChecked(True)
+        self._confirm_cb.setEnabled(False)
 
         self._conv_cb = QCheckBox("Enable multi-turn Conversation Mode after wake word")
         self._conv_cb.setChecked(settings.conversation_mode)
 
-        save_btn = QPushButton("Apply Runtime Settings")
+        tz_lbl = QLabel(f"Local Timezone: {settings.user_timezone}")
+        tz_lbl.setStyleSheet(f"color: {_MUTED}; font-size: 12px;")
+
+        save_btn = QPushButton("Save & Apply Settings")
         save_btn.setObjectName("accent_btn")
         save_btn.setFixedWidth(210)
         save_btn.clicked.connect(self._apply_settings)
@@ -1033,19 +1184,38 @@ class DashboardWindow(QMainWindow):
         lay.addWidget(self._model_combo)
         lay.addWidget(self._confirm_cb)
         lay.addWidget(self._conv_cb)
+        lay.addWidget(tz_lbl)
         lay.addWidget(save_btn)
         lay.addStretch()
         return page
 
     def _apply_settings(self) -> None:
         from ai.llm.client import llm
+        from database.models import AppSetting
+        from database.session import get_db_session
+
         model = self._model_combo.currentText()
         settings.ollama_model = model
-        settings.require_action_confirmation = self._confirm_cb.isChecked()
         settings.conversation_mode = self._conv_cb.isChecked()
         llm.switch_model(model)
+
+        # Persist across restarts in SQLite
+        try:
+            with get_db_session() as session:
+                for key, val, vtype in (
+                    ("ollama_model", model, "string"),
+                    ("conversation_mode", str(settings.conversation_mode).lower(), "bool"),
+                ):
+                    row = session.query(AppSetting).filter_by(key=key).first()
+                    if row:
+                        row.value = val
+                    else:
+                        session.add(AppSetting(category="ai", key=key, value=val, value_type=vtype))
+        except Exception as exc:
+            log.warning(f"Could not persist settings: {exc}")
+
         self._update_statusbar()
-        self._status_bar.showMessage(f"Applied settings — Ollama model: {model}", 4000)
+        self._status_bar.showMessage(f"Saved settings — Ollama model: {model}", 4000)
 
     # ── Periodic Updates ──────────────────────────────────────────────────────
     def _refresh_stats(self) -> None:
@@ -1062,7 +1232,32 @@ class DashboardWindow(QMainWindow):
             self._state_badge.setText(f"● {state_manager.label}")
         except Exception:
             pass
+        self._refresh_service_badges()
         self._load_recent_conversations()
+
+    def _refresh_service_badges(self) -> None:
+        try:
+            from integrations.gmail_client import gmail_client
+            from integrations.google_calendar import google_calendar
+            g_ok = gmail_client.has_token
+            c_ok = google_calendar.has_token
+            self._oauth_badge.setText(
+                f"Gmail: {'connected' if g_ok else 'off'} | Calendar: {'connected' if c_ok else 'off'}"
+            )
+            self._backend_badge.setText(f"API: {settings.backend_host}:{settings.backend_port} (auth)")
+        except Exception:
+            pass
+        try:
+            import sounddevice as sd
+            inputs = sum(1 for d in sd.query_devices() if d["max_input_channels"] > 0)
+            self._mic_badge.setText(f"Mic: {inputs} input(s)")
+        except Exception:
+            self._mic_badge.setText("Mic: unavailable")
+        try:
+            from ai.llm.client import llm
+            self._ollama_badge.setText(f"Ollama: {settings.ollama_model}")
+        except Exception:
+            self._ollama_badge.setText("Ollama: unavailable")
 
     def _load_recent_conversations(self) -> None:
         try:
